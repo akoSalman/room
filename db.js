@@ -112,6 +112,25 @@ try { db.exec('ALTER TABLE messages ADD COLUMN parent_id INTEGER'); } catch {}
 // Every message list asks "how many comments does this have", and the comments
 // screen asks "which are this message's" — both are this index.
 try { db.exec('CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id)'); } catch {}
+// ── The index nearly every query in this app needed and did not have ───────
+//
+// Found by asking SQLite rather than guessing, while looking at why clearing
+// a chat was slow:
+//
+//   SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 50
+//   -> SCAN messages
+//
+// That is the query behind opening a chat, and it read the whole table. So
+// did the per-room MAX(id) that /dm-rooms runs ONCE PER DM to order the chat
+// list, and the delete that clearing a chat performs. On a database that has
+// grown — bistbarg's disk went from 40 GB to 58 GB in six weeks — a full scan
+// per chat open is the difference between instant and visibly slow, and a
+// slow enough request is one the proxy in front gives up on.
+//
+// (room_id, id) rather than (room_id): the id is what every one of those
+// queries then orders by or bounds on, so the index answers them outright
+// instead of sending SQLite back to the table.
+try { db.exec('CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id)'); } catch {}
 // One-time backfill: voices sent before the played-status feature existed
 // can never receive a voice_played event, so treat them as already played.
 db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)');

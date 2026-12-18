@@ -4476,10 +4476,10 @@ test('CLEARING A DM FOR BOTH SIDES WORKS', async () => {
   const sockA = await connect(a.token);
   const sockB = await connect(b.token);
   // A DM room, made the way the app makes one.
-  const dm = await api('/dm', 'POST', { username: 'clr2b' }, a.token)
-    .catch(() => null);
-  const roomId = dm && dm.id ? dm.id : null;
-  if (!roomId) { console.log('      (no /dm endpoint — skipping)'); return; }
+  const bId = (await api('/search?q=clr2b', 'GET', null, a.token)).users[0].id;
+  const dm = await api(`/dm/${bId}`, 'POST', null, a.token);
+  assert.ok(dm && dm.id, `could not open a DM: ${JSON.stringify(dm)}`);
+  const roomId = dm.id;
   await emit(sockA, 'send_message', { roomId, type: 'text', content: 'hello' });
   await emit(sockB, 'send_message', { roomId, type: 'text', content: 'hi back' });
 
@@ -4525,6 +4525,154 @@ test('clearing an empty chat is not an error', async () => {
   const room = await api('/rooms', 'POST', { name: 'clear-room-5' }, me.token);
   const res = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
   assert.ok(res && !res.error, `clearing an empty chat failed: ${JSON.stringify(res)}`);
+});
+
+test('CLEARING FOR BOTH TAKES THE MEDIA WITH IT', async () => {
+  // destroyMessage states the rule for every other delete: "Deleting a
+  // message is supposed to mean the photo is gone", because otherwise
+  // anybody who kept the url still had the photo. Clearing a DM for both
+  // sides is the most deliberate delete in the app, and it was the one path
+  // that left every photo and video sitting on the server.
+  const a = await signUp('clrm1');
+  const b = await signUp('clrm2');
+  const sockA = await connect(a.token);
+  const bId = (await api('/search?q=clrm2', 'GET', null, a.token)).users[0].id;
+  const dm = await api(`/dm/${bId}`, 'POST', null, a.token);
+  assert.ok(dm && dm.id, `could not open a DM: ${JSON.stringify(dm)}`);
+
+  // A real file in the uploads directory, referenced by a real message.
+  // Through the harness's own helpers: bytes in uploads/, registered as this
+  // account's, because the server refuses an attachment nobody uploaded. The
+  // first version of this test wrote to a scratch directory the server never
+  // looks in and attached a file it had no record of, so the message was not
+  // stored and the assertion was about nothing.
+  const name = `cleartest-${Date.now()}.jpg`;
+  const abs = path.join('uploads', name);
+  fs.writeFileSync(abs, 'not really a jpeg');
+  await emit(sockA, 'send_message', {
+    roomId: dm.id, type: 'image', content: null,
+    filePath: attach(name, a.token), fileName: name,
+  });
+  assert.ok(fs.existsSync(abs), 'the test file vanished before the test ran');
+
+  const res = await api(`/clear-history/${dm.id}`, 'POST', { scope: 'both' }, a.token);
+  assert.ok(res && !res.error, `clearing failed: ${JSON.stringify(res)}`);
+  // Unlinked asynchronously, so give it a moment.
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(!fs.existsSync(abs),
+    'the photo is still on the server after the chat was cleared for both');
+});
+
+test('…and leaves no rows pointing at messages that are gone', async () => {
+  // The reactions were deleted AFTER their messages, by a subquery reading
+  // the messages table — by which time it matched nothing. upload_refs,
+  // which is the reference count deciding whether a file may be deleted, was
+  // never touched at all, so a cleared chat kept its media alive for ever.
+  const a = await signUp('clrm3');
+  const b = await signUp('clrm4');
+  const sockA = await connect(a.token);
+  const bId = (await api('/search?q=clrm4', 'GET', null, a.token)).users[0].id;
+  const dm = await api(`/dm/${bId}`, 'POST', null, a.token);
+  assert.ok(dm && dm.id, `could not open a DM: ${JSON.stringify(dm)}`);
+
+  const name = `cleartest2-${Date.now()}.jpg`;
+  fs.writeFileSync(path.join('uploads', name), 'x');
+  await emit(sockA, 'send_message', {
+    roomId: dm.id, type: 'image', content: null,
+    filePath: attach(name, a.token), fileName: name,
+  });
+  const msgs = await api(`/messages/${dm.id}`, 'GET', null, a.token);
+  const list = Array.isArray(msgs) ? msgs : (msgs.page || msgs.messages || []);
+  const target = list.find(m => m.type === 'image');
+  assert.ok(target, 'the image message was not stored');
+  // The real event, awaited — the first version called a 'react' event that
+  // does not exist and swallowed the failure, so no reaction was ever added
+  // and the test could not have caught what it was written for.
+  const reacted = waitFor(sockA, 'reactions_updated', p => p.messageId === target.id);
+  sockA.emit('toggle_reaction', { messageId: target.id, emoji: '🔥' });
+  await reacted;
+
+  await api(`/clear-history/${dm.id}`, 'POST', { scope: 'both' }, a.token);
+
+  // Read the database the server is using, directly: the point is what is
+  // LEFT BEHIND, which no endpoint reports.
+  const Database = require('better-sqlite3');
+  const raw = new Database(process.env.DB_PATH, { readonly: true });
+  const orphanRefs = raw.prepare(
+    'SELECT COUNT(*) AS n FROM upload_refs WHERE message_id NOT IN (SELECT id FROM messages)'
+  ).get().n;
+  const orphanReactions = raw.prepare(
+    'SELECT COUNT(*) AS n FROM reactions WHERE message_id NOT IN (SELECT id FROM messages)'
+  ).get().n;
+  raw.close();
+  assert.strictEqual(orphanRefs, 0,
+    `${orphanRefs} upload_refs row(s) point at deleted messages, so their files can never be freed`);
+  assert.strictEqual(orphanReactions, 0,
+    `${orphanReactions} reaction(s) survived the messages they were on`);
+});
+
+test('a forwarded copy keeps its file when the original chat is cleared', async () => {
+  // The reference count is what makes the deletion safe. Without the check,
+  // clearing one chat would take the photo out of another.
+  const a = await signUp('clrm5');
+  const b = await signUp('clrm6');
+  const sockA = await connect(a.token);
+  const bId = (await api('/search?q=clrm6', 'GET', null, a.token)).users[0].id;
+  const dm = await api(`/dm/${bId}`, 'POST', null, a.token);
+  assert.ok(dm && dm.id, `could not open a DM: ${JSON.stringify(dm)}`);
+  const keep = await api('/rooms', 'POST', { name: 'keeper-room' }, a.token);
+
+  const name = `cleartest3-${Date.now()}.jpg`;
+  const abs = path.join('uploads', name);
+  fs.writeFileSync(abs, 'shared bytes');
+  const shared = attach(name, a.token);
+  // The same file in two places, which is exactly what a forward produces.
+  await emit(sockA, 'send_message', {
+    roomId: dm.id, type: 'image', filePath: shared, fileName: name,
+  });
+  await emit(sockA, 'send_message', {
+    roomId: keep.id, type: 'image', filePath: shared, fileName: name,
+  });
+
+  await api(`/clear-history/${dm.id}`, 'POST', { scope: 'both' }, a.token);
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(fs.existsSync(abs),
+    'clearing one chat deleted a photo that is still in another');
+});
+
+test('A CHAT WITH A REACTION IN IT CAN BE CLEARED AT ALL', async () => {
+  // THE REPORTED BUG. reactions.message_id REFERENCES messages(id), and
+  // better-sqlite3 turns foreign keys ON by default — unlike bare SQLite,
+  // which is what made this easy to rule out by reading. The handler deleted
+  // the messages FIRST and the reactions after:
+  //
+  //     DELETE FROM messages WHERE room_id = ? AND id <= ?;
+  //     DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages …)
+  //
+  // so the first statement hit "FOREIGN KEY constraint failed" the moment any
+  // message in the chat carried a reaction — which in a real chat is most of
+  // them. The request threw, the user saw a server error, and nothing was
+  // cleared.
+  const a = await signUp('clrfk1');
+  const b = await signUp('clrfk2');
+  const sockA = await connect(a.token);
+  const bId = (await api('/search?q=clrfk2', 'GET', null, a.token)).users[0].id;
+  const dm = await api(`/dm/${bId}`, 'POST', null, a.token);
+  assert.ok(dm && dm.id, `could not open a DM: ${JSON.stringify(dm)}`);
+
+  const seen = waitFor(sockA, 'message_received', m => m.content === 'react to this');
+  await emit(sockA, 'send_message', { roomId: dm.id, type: 'text', content: 'react to this' });
+  const msg = await seen;
+  const reacted = waitFor(sockA, 'reactions_updated', p => p.messageId === msg.id);
+  sockA.emit('toggle_reaction', { messageId: msg.id, emoji: '🔥' });
+  await reacted;
+
+  const res = await api(`/clear-history/${dm.id}`, 'POST', { scope: 'both' }, a.token);
+  assert.ok(res && !res.error,
+    `clearing a chat that has a reaction in it failed: ${JSON.stringify(res)}`);
+  const after = await api(`/messages/${dm.id}`, 'GET', null, a.token);
+  const list = Array.isArray(after) ? after : (after.page || after.messages || []);
+  assert.strictEqual(list.length, 0, 'the chat was not actually cleared');
 });
 
 main().catch(err => { console.error(err); process.exit(1); });

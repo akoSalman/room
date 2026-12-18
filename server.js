@@ -1615,6 +1615,36 @@ async function sendWebPushToUsers(userIds, title, body, data = {}) {
 }
 
 // Permanently remove a message (used by user deletes and one-time expiry).
+/**
+ * Delete the uploaded files these messages were the last owner of.
+ *
+ * The same rule destroyMessage follows, applied to a batch: a file goes when
+ * nothing references it any more, and stays when something does — a forward,
+ * or another message that was sent the same bytes and deduplicated onto them.
+ * upload_refs is that reference count, so this must run AFTER those rows have
+ * been deleted, or every file looks shared and nothing is ever removed.
+ *
+ * Takes rows of { file_path }; messages without one are skipped.
+ */
+function releaseMediaOf(rows) {
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) {
+    if (!row || !row.file_path) continue;
+    // Never the stored string: file_path came from a client, and path.join
+    // normalises '..' away. safeUploadName, inside uploadNamesIn, is what
+    // makes this a filename rather than a path out of the directory.
+    for (const name of mediaAccess.uploadNamesIn(row.file_path)) {
+      const shared = db.prepare('SELECT 1 FROM upload_refs WHERE name = ? LIMIT 1').get(name);
+      if (shared) continue;
+      fs.unlink(path.join(__dirname, 'uploads', name), () => {});
+      for (const w of THUMB_WIDTHS) {
+        fs.unlink(path.join(THUMB_DIR, `${name}_${w}.jpg`), () => {});
+      }
+      try { db.prepare('DELETE FROM uploads WHERE name = ?').run(name); } catch {}
+    }
+  }
+}
+
 // One-time media also has its uploaded file removed from disk.
 function destroyMessage(msg) {
   db.prepare('DELETE FROM reactions WHERE message_id = ?').run(msg.id);
@@ -2718,9 +2748,53 @@ app.post('/clear-history/:roomId', authMiddleware, (req, res) => {
     if (!room.is_dm) return res.status(400).json({ error: 'Only a direct chat can be cleared for both' });
     const rows = db.prepare('SELECT id, file_path FROM messages WHERE room_id = ? AND id <= ?')
       .all(room.id, upto);
-    db.prepare('DELETE FROM messages WHERE room_id = ? AND id <= ?').run(room.id, upto);
-    db.prepare('DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE room_id = ?)')
-      .run(room.id);
+    // ── Everything that hangs off these messages goes with them ────────────
+    //
+    // In ONE transaction, and in an order where each statement can still see
+    // what it is deleting.
+    //
+    // The reactions were deleted AFTER their messages, by a subquery reading
+    // the messages table:
+    //
+    //     DELETE FROM messages WHERE room_id = ? AND id <= ?;
+    //     DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages …)
+    //
+    // By then the subquery matches nothing, so every reaction on a cleared
+    // chat stayed in the database for good. Same for upload_refs,
+    // hidden_messages and message_views, which were never touched at all —
+    // and upload_refs is the reference count that decides whether a file may
+    // be deleted, so rows pointing at messages that no longer exist keep
+    // media alive for ever.
+    const ids = rows.map(r => r.id);
+    const clearAll = db.transaction(() => {
+      // Before the messages, while the ids still resolve. Batched, because
+      // SQLite has a limit on how many parameters one statement may bind and
+      // a long chat goes well past it.
+      for (let i = 0; i < ids.length; i += 400) {
+        const batch = ids.slice(i, i + 400);
+        const marks = batch.map(() => '?').join(',');
+        db.prepare(`DELETE FROM reactions WHERE message_id IN (${marks})`).run(...batch);
+        db.prepare(`DELETE FROM upload_refs WHERE message_id IN (${marks})`).run(...batch);
+        db.prepare(`DELETE FROM hidden_messages WHERE message_id IN (${marks})`).run(...batch);
+        try {
+          db.prepare(`DELETE FROM message_views WHERE message_id IN (${marks})`).run(...batch);
+        } catch {}
+      }
+      db.prepare('DELETE FROM messages WHERE room_id = ? AND id <= ?').run(room.id, upto);
+    });
+    clearAll();
+    // ── And the bytes, which is what "cleared for both" is for ─────────────
+    //
+    // destroyMessage states the rule for every other delete: "Deleting a
+    // message is supposed to mean the photo is gone", because anybody who
+    // kept the url still had the photo otherwise. Clearing a DM for both
+    // sides is the most deliberate delete in the app and it was the one path
+    // that left every photo and video on the server.
+    //
+    // After the transaction, so a file is only unlinked once the rows that
+    // referenced it are really gone — and the shared-reference check below is
+    // what makes a forwarded copy survive.
+    releaseMediaOf(rows);
     // The other side is told so their screen empties too, rather than showing
     // messages that no longer exist until they next reload.
     io.to('room:' + room.id).emit('history_cleared', { roomId: room.id, uptoId: upto, scope: 'both' });
