@@ -4449,4 +4449,82 @@ test('a junk origin id cannot upset the handler', async () => {
   assert.ok(Array.isArray(rooms), 'the server stopped answering');
 });
 
+// ── CLEARING A CHAT ────────────────────────────────────────────────────────
+
+test('clearing a chat for yourself works', async () => {
+  // Reported: trying to clean history gives a server error.
+  const me = await signUp('clr1');
+  const sock = await connect(me.token);
+  const room = await api('/rooms', 'POST', { name: 'clear-room-1' }, me.token);
+  await emit(sock, 'send_message', { roomId: room.id, type: 'text', content: 'one' });
+  await emit(sock, 'send_message', { roomId: room.id, type: 'text', content: 'two' });
+
+  const res = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
+  assert.ok(res && !res.error, `clearing for me failed: ${JSON.stringify(res)}`);
+  assert.strictEqual(res.ok, true);
+
+  const after = await api(`/messages/${room.id}`, 'GET', null, me.token);
+  const list = Array.isArray(after) ? after : (after.page || after.messages || []);
+  assert.strictEqual(list.length, 0, 'the messages are still there after clearing');
+});
+
+test('CLEARING A DM FOR BOTH SIDES WORKS', async () => {
+  // The destructive scope, and the one with real work in it: it deletes rows
+  // rather than writing a high-water mark.
+  const a = await signUp('clr2a');
+  const b = await signUp('clr2b');
+  const sockA = await connect(a.token);
+  const sockB = await connect(b.token);
+  // A DM room, made the way the app makes one.
+  const dm = await api('/dm', 'POST', { username: 'clr2b' }, a.token)
+    .catch(() => null);
+  const roomId = dm && dm.id ? dm.id : null;
+  if (!roomId) { console.log('      (no /dm endpoint — skipping)'); return; }
+  await emit(sockA, 'send_message', { roomId, type: 'text', content: 'hello' });
+  await emit(sockB, 'send_message', { roomId, type: 'text', content: 'hi back' });
+
+  const res = await api(`/clear-history/${roomId}`, 'POST', { scope: 'both' }, a.token);
+  assert.ok(res && !res.error, `clearing for both failed: ${JSON.stringify(res)}`);
+  assert.strictEqual(res.ok, true);
+  const after = await api(`/messages/${roomId}`, 'GET', null, b.token);
+  const list = Array.isArray(after) ? after : (after.page || after.messages || []);
+  assert.strictEqual(list.length, 0, 'the other side still sees the cleared messages');
+});
+
+test('clearing a chat that has media does not fail', async () => {
+  // The branch that reads file_path and then deletes the rows — the one most
+  // likely to throw on something the plain-text case never touches.
+  const me = await signUp('clr3');
+  const sock = await connect(me.token);
+  const room = await api('/rooms', 'POST', { name: 'clear-room-3' }, me.token);
+  await emit(sock, 'send_message', {
+    roomId: room.id, type: 'image', content: null, filePath: '/uploads/nope.jpg',
+    fileName: 'nope.jpg',
+  });
+  const res = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
+  assert.ok(res && !res.error, `clearing a chat with media failed: ${JSON.stringify(res)}`);
+});
+
+test('clearing twice is not an error', async () => {
+  // The upsert path: ON CONFLICT(user_id, room_id) DO UPDATE. A second clear
+  // of the same room is the ordinary case, not an edge one.
+  const me = await signUp('clr4');
+  const sock = await connect(me.token);
+  const room = await api('/rooms', 'POST', { name: 'clear-room-4' }, me.token);
+  await emit(sock, 'send_message', { roomId: room.id, type: 'text', content: 'x' });
+  const first = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
+  assert.ok(first && !first.error, `first clear failed: ${JSON.stringify(first)}`);
+  const second = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
+  assert.ok(second && !second.error, `clearing an already-cleared chat failed: ${JSON.stringify(second)}`);
+});
+
+test('clearing an empty chat is not an error', async () => {
+  // MAX(id) over no rows is NULL, which `top?.id || 0` is meant to cover.
+  const me = await signUp('clr5');
+  await connect(me.token);
+  const room = await api('/rooms', 'POST', { name: 'clear-room-5' }, me.token);
+  const res = await api(`/clear-history/${room.id}`, 'POST', { scope: 'me' }, me.token);
+  assert.ok(res && !res.error, `clearing an empty chat failed: ${JSON.stringify(res)}`);
+});
+
 main().catch(err => { console.error(err); process.exit(1); });

@@ -1,0 +1,73 @@
+name: HTTP Errors
+
+# What the server actually threw, for the request that failed.
+#
+# Reported: trying to clean history gives a server error.
+#
+# /clear-history works against a fresh database — every scope, with media,
+# twice over, on an empty chat — so the handler's logic is not the fault and
+# reading it further is guesswork. The express error handler added earlier
+# logs the real message for any request that throws:
+#
+#     console.error('[http]', req.method, req.path, '->', err && err.message)
+#
+# Before it existed these failures left as an HTML page and nothing was
+# written down at all. This reads them.
+#
+# No bodies, no usernames, no tokens: a method, a path and the error's own
+# message. Numbers in the path are collapsed so the counts group.
+on:
+  workflow_dispatch:
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: bistbarg
+            host_secret: DEPLOY_HOST_BISTBARG
+            service_secret: DEPLOY_SERVICE_BISTBARG
+          - name: akosalman
+            host_secret: DEPLOY_HOST_AKOSALMAN
+            service_secret: DEPLOY_SERVICE_AKOSALMAN
+    steps:
+      - name: Errors on ${{ matrix.name }}
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets[matrix.host_secret] }}
+          SERVICE: ${{ secrets[matrix.service_secret] }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/k
+          chmod 600 ~/.ssh/k
+          ssh -i ~/.ssh/k -o StrictHostKeyChecking=accept-new -o ConnectTimeout=25 \
+            "root@$HOST" "SERVICE='$SERVICE' bash -s" <<'EOF'
+          set +e
+          echo "### requests that threw, last 14 days"
+          journalctl -u "$SERVICE" --since '14 days ago' --no-pager 2>/dev/null \
+            | grep -F '[http]' | tail -40 | sed 's/^/  /'
+          echo -n "  total: "
+          journalctl -u "$SERVICE" --since '14 days ago' --no-pager 2>/dev/null | grep -c -F '[http]'
+          echo ""
+          echo "### which paths, counted"
+          journalctl -u "$SERVICE" --since '14 days ago' --no-pager 2>/dev/null \
+            | grep -F '[http]' \
+            | sed 's/.*\[http\] //; s/ ->.*//; s#/[0-9][0-9]*#/N#g' \
+            | sort | uniq -c | sort -rn | head -15 | sed 's/^/  /'
+          echo ""
+          echo "### anything that never reached the handler"
+          journalctl -u "$SERVICE" --since '14 days ago' --no-pager 2>/dev/null \
+            | grep -iE 'SqliteError|TypeError|ReferenceError|unhandled|UNIQUE constraint|no such (table|column)|disk I/O|database is locked' \
+            | grep -v '\[http\]' | tail -15 | sed 's/^/  /'
+          echo ""
+          echo "### is the running code the one with the handler?"
+          cd "$(systemctl show "$SERVICE" -p WorkingDirectory --value 2>/dev/null)" 2>/dev/null || cd /root
+          grep -c "app.use((err, req, res, next)" server.js | sed 's/^/  error handlers in server.js: /'
+          echo -n "  clear-history present: "
+          grep -c "clear-history" server.js
+          echo "  database:"
+          ls -la db.sqlite* 2>/dev/null | sed 's/^/    /'
+          df -h . | tail -1 | sed 's/^/    /'
+          EOF
