@@ -5028,6 +5028,9 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
           id: item.msgId ?? abs,
           url: local || abs,
           name: item.name || 'Video',
+          // Kept so a saved copy that will not play can be thrown away and
+          // fetched again, rather than retried for ever.
+          remoteUrl: abs,
         });
         setVideoMini(false);
         return;
@@ -5782,7 +5785,10 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
                 onOpen={(playUrl) => {
                   if (selectMode) { toggleSelected(msg); return; }
                   setVideoPlaylist(chatVideos());
-                  setVideoItem({ id: msg.id, url: playUrl, name: msg.file_name || 'Video' });
+                  setVideoItem({
+                    id: msg.id, url: playUrl, name: msg.file_name || 'Video',
+                    remoteUrl: uri,
+                  });
                   setVideoMini(false);
                   if (msg.one_time_seconds && !mine) startOneTimeClock(msg);
                 }}
@@ -6420,6 +6426,22 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
         onExpand={() => setVideoMini(false)}
         onClose={() => { setVideoItem(null); setVideoMini(false); closedVideo(); }}
         onSelect={(it) => setVideoItem(it)}
+        // ── A saved copy that will not play ──────────────────────────────
+        //
+        // Reported with a photograph: "Saved on this device" over
+        // java.io.EOFException — the player reaching the end of the file
+        // before the container said it should, which is a truncated
+        // download. The bytes do not improve on a second attempt, so Retry
+        // replayed the same broken file and the video was unplayable for
+        // good.
+        //
+        // The local copy is deleted and the player re-pointed at the server,
+        // so the next play fetches it afresh.
+        onLocalBroken={(it) => {
+          if (!it.remoteUrl) return;
+          attachments.remove(it.remoteUrl).catch(() => {});
+          setVideoItem({ ...it, url: it.remoteUrl });
+        }}
       />
 
       {/* ── A message's comments ──

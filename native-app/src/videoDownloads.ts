@@ -90,6 +90,29 @@ function ensureDir(): Promise<any> {
   return dirReady;
 }
 
+/**
+ * Where a download is written WHILE it is running.
+ *
+ * Reported: a saved video would not play — java.io.EOFException, which is the
+ * player reaching the end of the file before the container said it should.
+ *
+ * The finished-download path already refuses a short file and deletes it. But
+ * that check only runs when downloadAsync RETURNS, and the ordinary way a
+ * download ends on these networks is that it does not: the app is killed, the
+ * phone restarts, Android reclaims the process. expo had been writing
+ * straight to the final path, so what was left behind was a partial file
+ * exactly where a finished one lives — and localUri below adopted it on the
+ * next launch because it existed and was not empty. The player then had a
+ * readable header over frames that were never fetched.
+ *
+ * Writing beside it and renaming on success means a file at the final path
+ * is a complete one by construction, with no size to compare and no network
+ * needed to tell the difference.
+ */
+function partPathFor(url: string): string {
+  return pathFor(url) + '.part';
+}
+
 function pathFor(url: string): string {
   return `${DIR}${keyFor(url)}`;
 }
@@ -186,9 +209,13 @@ export async function start(url: string): Promise<string | null> {
   lastEmitAt.delete(key);
   emit();
 
+  const part = partPathFor(url);
+  // Nothing of an earlier attempt: resuming across launches is not wired up,
+  // so an old part is bytes from a url that may since have been re-signed.
+  try { await FileSystem.deleteAsync(part, { idempotent: true }); } catch {}
   const task = FileSystem.createDownloadResumable(
     url,
-    pathFor(url),
+    part,
     { headers: mediaHeaders(url) },
     (p) => {
       const cur = state.get(key);
@@ -221,6 +248,7 @@ export async function start(url: string): Promise<string | null> {
     const short = total > 0 && size > 0 && size < total;
     if (!downloadUsable({ status: (res as any).status, size, expected: total })) {
       // Nothing usable is left behind to be mistaken for a finished download.
+      try { await FileSystem.deleteAsync(part, { idempotent: true }); } catch {}
       try { await FileSystem.deleteAsync(pathFor(url), { idempotent: true }); } catch {}
       state.set(key, {
         written: 0, total: state.get(key)?.total || 0, status: 'failed',
@@ -230,8 +258,23 @@ export async function start(url: string): Promise<string | null> {
       emit();
       return null;
     }
+    // Into place only now that it is known to be whole. The rename is the
+    // moment the file becomes "downloaded", and it is atomic, so there is no
+    // instant at which a reader can see a partial file under the real name.
+    try {
+      await FileSystem.deleteAsync(pathFor(url), { idempotent: true });
+      await FileSystem.moveAsync({ from: part, to: pathFor(url) });
+    } catch {
+      // Could not put it in place: better no file than one under a name that
+      // promises it is complete.
+      try { await FileSystem.deleteAsync(part, { idempotent: true }); } catch {}
+      state.set(key, { written: 0, total, status: 'failed', reason: 'Could not save the video' });
+      lastEmitAt.delete(key);
+      emit();
+      return null;
+    }
     const cur = state.get(key);
-    state.set(key, { written: cur?.written || size, total: cur?.total || size, status: 'done', uri: res.uri });
+    state.set(key, { written: cur?.written || size, total: cur?.total || size, status: 'done', uri: pathFor(url) });
     lastEmitAt.delete(key);
     emit();
     return res.uri;
@@ -257,6 +300,7 @@ export async function cancel(url: string) {
   try { await task?.cancelAsync(); } catch {}
   // Leave no half-written file behind to be mistaken for a finished download.
   try { await FileSystem.deleteAsync(pathFor(url), { idempotent: true }); } catch {}
+  try { await FileSystem.deleteAsync(partPathFor(url), { idempotent: true }); } catch {}
 }
 
 export async function remove(url: string) {
@@ -264,6 +308,7 @@ export async function remove(url: string) {
   state.delete(key);
   emit();
   try { await FileSystem.deleteAsync(pathFor(url), { idempotent: true }); } catch {}
+  try { await FileSystem.deleteAsync(partPathFor(url), { idempotent: true }); } catch {}
 }
 
 /**

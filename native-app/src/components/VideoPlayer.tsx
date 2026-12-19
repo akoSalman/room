@@ -32,10 +32,32 @@ import {
 } from '../videoControls';
 import { mediaSource } from '../mediaSource';
 
-export type VideoItem = { id: number | string; url: string; name: string };
+export type VideoItem = {
+  id: number | string;
+  url: string;
+  name: string;
+  /**
+   * Where the file came from, when `url` is a copy saved on this device.
+   *
+   * Without it a local copy that will not play is a dead end: Retry replays
+   * the same bytes, which fail the same way, for ever. See onLocalBroken.
+   */
+  remoteUrl?: string;
+};
 
 type Props = {
   item: VideoItem | null;
+  /**
+   * The copy saved on this device cannot be played — throw it away and fetch
+   * it again.
+   *
+   * Reported with a photograph: "Saved on this device", and
+   * java.io.EOFException, which is the player reaching the end of the file
+   * before the container said it should — a truncated download. Retry only
+   * bumped an attempt counter and played the SAME file, so the video was
+   * permanently unplayable with a button on it promising otherwise.
+   */
+  onLocalBroken?: (item: VideoItem) => void;
   playlist: VideoItem[];
   minimized: boolean;
   onMinimize: () => void;
@@ -56,7 +78,7 @@ function fmtTime(ms: number): string {
 }
 
 export default function VideoPlayer({
-  item, playlist, minimized, onMinimize, onExpand, onClose, onSelect,
+  item, playlist, minimized, onMinimize, onExpand, onClose, onSelect, onLocalBroken,
 }: Props) {
   const videoRef = useRef<Video>(null);
   const win = Dimensions.get('window');
@@ -375,9 +397,18 @@ export default function VideoPlayer({
           {!!reason && <Text style={s.failReason}>{reason}</Text>}
           <TouchableOpacity
             style={s.retry}
-            onPress={() => { setFailed(false); setReady(false); setBuffering(true); setAttempt(a => a + 1); }}
+            onPress={() => {
+              setFailed(false); setReady(false); setBuffering(true);
+              // A local file that failed will fail again: the bytes do not
+              // change between attempts. Hand it back to be discarded and
+              // re-fetched, and only then try again.
+              if (isLocal && item && onLocalBroken) onLocalBroken(item);
+              setAttempt(a => a + 1);
+            }}
           >
-            <Text style={s.retryText}>Retry</Text>
+            <Text style={s.retryText}>
+              {isLocal && onLocalBroken ? 'Download again' : 'Retry'}
+            </Text>
           </TouchableOpacity>
         </View>
       )}
