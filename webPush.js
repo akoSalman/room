@@ -84,6 +84,19 @@ function payloadFor(title, body, data = {}) {
     // can open that THREAD. A comment is never in the conversation itself, so
     // without this the tap led to a chat with nothing new in it.
     parentId: data.parentId ? String(data.parentId) : '',
+    // ── When it was sent, so a late one can be refused ────────────────────
+    //
+    // Reported: the web on a laptop raises notifications for messages that
+    // were read long ago.
+    //
+    // A push service QUEUES: a push for a browser that is asleep or offline
+    // is held and delivered when it comes back. The service worker drew
+    // every one of them, however old, because nothing in the payload said
+    // how old it was. notify.js already has the rule for this and names the
+    // path it is for — "a backstop for the paths Firebase's lifetime does
+    // not cover: Web Push and Najva" — and Web Push was the one that never
+    // applied it.
+    sentAt: Number(data.sentAt) || Date.now(),
   });
 }
 
@@ -115,12 +128,41 @@ function ensureKeys(env, store) {
 }
 
 /**
+ * How long a web push is worth delivering, in milliseconds.
+ *
+ * Taken from notify.js, which explains the choice: long enough to survive the
+ * brief outages these networks have all day, short enough that nobody is
+ * handed last night's conversation when their laptop wakes up.
+ */
+const DEFAULT_TTL_MS = require('./notify').PUSH_TTL_MS;
+
+/**
  * Send one notification.
  *
  * Resolves `{ ok }` or `{ ok: false, gone }` — never throws, because one dead
  * subscription must not take down the loop sending to everybody else.
  */
-async function sendOne(sub, payload, keys, subject) {
+/**
+ * The caller's lifetime, in milliseconds, or the default.
+ *
+ * Accepts what the Firebase side already speaks — "45s" — so a call's
+ * lifetime does not have to be written twice in two notations.
+ */
+function ttlMsFrom(ttl) {
+  if (typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0) return ttl;
+  if (typeof ttl === 'string') {
+    const m = /^(\d+)s$/.exec(ttl.trim());
+    // A positive number of seconds only. "0s" means "deliver this instant or
+    // drop it", which no caller here wants and which silently loses a
+    // notification whenever the browser is a moment late — and the number 0
+    // already falls through to the default, so letting the string behave
+    // differently would be a difference with no reason behind it.
+    if (m && Number(m[1]) > 0) return Number(m[1]) * 1000;
+  }
+  return DEFAULT_TTL_MS;
+}
+
+async function sendOne(sub, payload, keys, subject, ttlMs = DEFAULT_TTL_MS) {
   const w = lib();
   if (!w || !keys) return { ok: false, gone: false };
   try {
@@ -133,7 +175,18 @@ async function sendOne(sub, payload, keys, subject) {
           publicKey: keys.publicKey,
           privateKey: keys.privateKey,
         },
-        TTL: 60 * 60 * 24,
+        // ── An hour, the same as every other push route ──────────────────
+        //
+        // This was 24 hours. The Firebase path was moved to an hour when
+        // exactly this was reported there — "notifications for messages
+        // received hours earlier and already seen and read" — and the web
+        // was left holding a day's backlog to deliver the moment a laptop
+        // woke up.
+        //
+        // The number comes from notify.js rather than being written again
+        // here: two copies of a lifetime is how one of them ends up a day
+        // long while the other is an hour.
+        TTL: Math.round(ttlMs / 1000),
       },
     );
     return { ok: true, gone: false };
@@ -147,4 +200,4 @@ function available(keys) {
   return !!(lib() && keys && keys.publicKey && keys.privateKey);
 }
 
-module.exports = { validSubscription, isGone, payloadFor, ensureKeys, sendOne, available };
+module.exports = { validSubscription, isGone, payloadFor, ensureKeys, sendOne, available, ttlMsFrom, DEFAULT_TTL_MS };

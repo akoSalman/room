@@ -1406,7 +1406,7 @@ async function sendPushToUsers(userIds, title, body, data = {}, android = {}) {
  * that drifts.
  */
 async function deliverPush(userIds, title, body, data, android) {
-  sendWebPushToUsers(userIds, title, body, data);
+  sendWebPushToUsers(userIds, title, body, data, android);
   // Najva runs ALONGSIDE Firebase and before its early return, because a
   // server with no Google credentials must still notify these phones — and
   // because on the networks this app is used on, Najva is the path that
@@ -1593,7 +1593,7 @@ app.delete('/web-push', authMiddleware, (req, res) => {
  * and one that the push service says is GONE is deleted rather than retried
  * forever.
  */
-async function sendWebPushToUsers(userIds, title, body, data = {}) {
+async function sendWebPushToUsers(userIds, title, body, data = {}, opts = {}) {
   if (!webPush.available(vapidKeys) || !userIds.length) return;
   let subs;
   try {
@@ -1607,7 +1607,11 @@ async function sendWebPushToUsers(userIds, title, body, data = {}) {
   if (!subs.length) return;
   const payload = webPush.payloadFor(title, body, data);
   await Promise.all(subs.map(async (s) => {
-    const r = await webPush.sendOne(s, payload, vapidKeys, VAPID_SUBJECT);
+    // A call says 45s and must keep it here too: a ring delivered an hour
+    // after the caller gave up is worse than no ring at all. Everything else
+    // takes the shared default.
+    const r = await webPush.sendOne(s, payload, vapidKeys, VAPID_SUBJECT,
+      webPush.ttlMsFrom(opts && opts.ttl));
     if (r.gone) {
       try { db.prepare('DELETE FROM web_push_subs WHERE endpoint = ?').run(s.endpoint); } catch {}
     }

@@ -54,9 +54,48 @@ self.addEventListener('fetch', e => {
 // but since iOS 16.4 a PWA added to the HOME SCREEN can receive a Web Push,
 // and that is what this handler is. Android and desktop browsers get the same
 // thing; the Android app has Firebase instead.
+// ── A notification for a message from hours ago ────────────────────────────
+//
+// Reported: the web on a laptop raises notifications for messages that were
+// read long ago.
+//
+// A push service QUEUES. A push for a browser that is asleep, closed or
+// offline is held and delivered when it comes back, and this server was
+// asking for it to be held for TWENTY-FOUR HOURS — so a laptop opened in the
+// morning was handed the whole of the previous evening, every message long
+// since read on the phone.
+//
+// notify.js already carries the rule, and names the path it is for: "a
+// backstop for the paths Firebase's lifetime does not cover: Web Push and
+// Najva". The native app applies it in pushRegistration.ts. Web Push, the
+// first path named, never did — this handler drew whatever arrived, however
+// old, because nothing in the payload said how old it was.
+//
+// Both halves are now in place: the server asks for an hour, and this
+// refuses anything that slipped through much older than that.
+//
+// FAILS OPEN, deliberately and in every uncertain case — a push with no
+// stamp from an older server, an unreadable number, a clock that disagrees.
+// Being wrong one way costs a notification somebody did not need; being
+// wrong the other way is silence, and silence is indistinguishable from the
+// app being broken. The window is wide for the same reason: a laptop's clock
+// can be out by an hour without anyone noticing, and judging an hour's
+// lifetime with an hour's error would refuse everything.
+const STALE_PUSH_MS = 6 * 60 * 60 * 1000;
+
+function pushIsStale(sentAt, now) {
+  const at = Number(sentAt);
+  if (!Number.isFinite(at) || at <= 0) return false;   // unstamped: show it
+  const t = Number(now);
+  if (!Number.isFinite(t)) return false;
+  return t - at > STALE_PUSH_MS;
+}
+
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch (err) { d = {}; }
+  // Nothing at all rather than a notification about last night.
+  if (pushIsStale(d.sentAt, Date.now())) return;
   const title = d.title || 'New message';
   const body = d.body || '';
   e.waitUntil(self.registration.showNotification(title, {
