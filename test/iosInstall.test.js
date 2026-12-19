@@ -182,7 +182,18 @@ test('a browser can be notified even with no Firebase credentials at all', () =>
   // The old function returned early when FCM was unconfigured.
   const fn = server.slice(server.indexOf('async function sendPushToUsers('), server.indexOf('// ── Web push'));
   assert.ok(fn.length > 0, 'sendPushToUsers is gone — this check would be vacuous');
-  assert.ok(/sendWebPushToUsers\(userIds, title, body, data\)/.test(fn), 'browsers are never pushed to');
+  // ── The property, not the argument list ────────────────────────────────
+  //
+  // This matched the call's exact text, so adding an argument broke it while
+  // the thing it names held perfectly. What matters is that browsers are
+  // pushed to AT ALL, and that it happens before the function gives up for
+  // want of Firebase credentials — which is the whole point for an iPhone.
+  assert.ok(/sendWebPushToUsers\(/.test(fn), 'browsers are never pushed to');
+  const webPushAt = fn.indexOf('sendWebPushToUsers(');
+  const fcmGiveUp = fn.indexOf('if (!fcmCreds) return;');
+  assert.ok(fcmGiveUp === -1 || webPushAt < fcmGiveUp,
+    'web push is sent only after the Firebase check, so a server with no Google '
+    + 'credentials never notifies a browser');
   assert.ok(fn.indexOf('sendWebPushToUsers') < fn.indexOf('if (!fcmCreds) return;'),
     'the web push happens after the Firebase check, so a server without Firebase sends nothing');
 });
