@@ -102,13 +102,18 @@ export function pickShot(o: {
   now: number;
   handled?: string[];
   freshMs?: number;
+  since?: number;
 }): Shot | null {
   const fresh = typeof o.freshMs === 'number' ? o.freshMs : FRESH_MS;
   const handled = o.handled || [];
+  const since = typeof o.since === 'number' && Number.isFinite(o.since) ? o.since : null;
   let best: Shot | null = null;
   for (const s of o.shots || []) {
     if (!s || !s.id) continue;
     if (handled.includes(s.id)) continue;
+    // Older than the moment being asked about. Only the shutter path passes
+    // `since`, and for it this is the whole safeguard: see SHOT_BACKDATE_MS.
+    if (since !== null && s.creationTime < since) continue;
     // A clock that has moved backwards, or an asset dated in the future,
     // would otherwise pass the age test for ever.
     const age = o.now - s.creationTime;
@@ -116,4 +121,71 @@ export function pickShot(o: {
     if (!best || s.creationTime > best.creationTime) best = s;
   }
   return best;
+}
+
+// ── The screenshot taken WHILE the app is open ───────────────────────────────
+//
+// Reported as: taking a screenshot should offer it to the composer the way
+// WhatsApp and Telegram do. Most of that was already built — the offer above —
+// but it was only ever looked for when the app came back to the front, and
+// TAKING A SCREENSHOT DOES NOT BACKGROUND THE APP. So the one case the request
+// is actually about, a screenshot taken with the chat on screen, raised no
+// event, ran no check, and showed no chip; the feature worked only if you
+// screenshotted something else and came back.
+//
+// expo-screen-capture's listener is the missing event. What it does NOT come
+// with is a file: on Android 14 and up it is Activity.ScreenCaptureCallback,
+// which fires at the shutter, before the picture is written to MediaStore at
+// all. (Below 14 it is a MediaStore observer, so the row exists by then.) That
+// difference is the whole reason for the two rules here.
+
+/**
+ * How far before the shutter a picture may be dated and still be this one.
+ *
+ * THE RISK THIS GUARDS IS OFFERING THE WRONG PICTURE. Asked at the shutter,
+ * "the newest screenshot" is still the PREVIOUS screenshot — the new one does
+ * not exist yet — and the previous one is within the freshness window for
+ * three minutes afterwards. Without a floor, the first look after the shutter
+ * would offer it, and a screenshot is very often of something private.
+ *
+ * Not zero, because the timestamps are not the same clock: the picture is
+ * dated when it is written, our moment is read when the callback reaches
+ * JavaScript, and a device under load can put a little daylight between them
+ * in either direction. Seconds, not minutes — long enough to survive that,
+ * short enough that anything it lets through is a screenshot taken seconds
+ * ago, which is the one old picture it is safe to be wrong about.
+ */
+export const SHOT_BACKDATE_MS = 3000;
+
+/**
+ * How long to keep looking for the file after the shutter, and how often.
+ *
+ * Android 14 tells us before writing the picture, so the first look routinely
+ * finds nothing and that is not an answer. Bounded because it must be: a
+ * screenshot that is never written — refused by policy, saved somewhere the
+ * media library cannot see — must end in no offer rather than in a loop. This
+ * runs only after a shutter, so it costs nothing the rest of the time.
+ */
+export const SHOT_WAIT_MS = 6000;
+export const SHOT_POLL_MS = 400;
+
+/** Has the file still not appeared, with time left to keep looking? */
+export function keepLooking(o: {
+  found?: boolean;
+  waitedMs?: unknown;
+  waitMs?: number;
+}): boolean {
+  if (!o || o.found) return false;
+  // CHECKED BY TYPE BEFORE BEING COERCED, because Number(null) is 0 — so a
+  // wait that could not be measured would read as "no time has passed yet"
+  // and this would answer "keep looking" to every call, for ever. The same
+  // coercion, in the same shape, once had the upload guard reporting a full
+  // disk as an empty one.
+  if (typeof o.waitedMs !== 'number') return false;
+  const waited = o.waitedMs;
+  // Unreadable means stop. The alternative is a loop with no end condition,
+  // and no offer is a perfectly good outcome here.
+  if (!Number.isFinite(waited) || waited < 0) return false;
+  const limit = typeof o.waitMs === 'number' && Number.isFinite(o.waitMs) ? o.waitMs : SHOT_WAIT_MS;
+  return waited < limit;
 }

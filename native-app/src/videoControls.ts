@@ -139,6 +139,31 @@ export function videoIsOpen(st: unknown): boolean {
 }
 
 /**
+ * Has the video just played through to its end?
+ *
+ * Asked for as: when the video reaches the end the head should go back to the
+ * beginning, so tapping play starts it again from the start.
+ *
+ * It is a real gap rather than a polish item. expo-av leaves a finished video
+ * parked on its last frame with the position at the duration, and asking a
+ * player that is already at the end to play gives you nothing to watch: the
+ * picture does not move, the bar does not move, and the button looks broken.
+ * Rewinding on finish is what makes the next tap mean something.
+ *
+ * `isLooping` is checked because a looping video returns to the start by
+ * itself — seeking it on finish would be two things fighting over the same
+ * playhead. The player sets looping off, so this is a guard rather than a
+ * case, and it keeps the rule true of any status it is handed.
+ */
+export function videoJustEnded(st: unknown): boolean {
+  if (!st || typeof st !== 'object') return false;
+  const s = st as any;
+  if (s.isLoaded !== true) return false;
+  if (s.isLooping === true) return false;
+  return s.didJustFinish === true;
+}
+
+/**
  * How long to wait before admitting it is not going to open.
  *
  * Without this there is no way out at all: if nothing loads and nothing

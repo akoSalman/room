@@ -25,11 +25,57 @@ const COMPOSER = fs.readFileSync(path.join(NAT, 'src', 'components', 'Composer.t
 const tests = [];
 const test = (n, f) => tests.push({ n, f });
 
-/** findScreenshot's body, which is where every decision below is made. */
+/**
+ * findScreenshot's body, which is where every decision below is made.
+ *
+ * Found by its NAME and then read by matching braces, not by matching its
+ * argument list. Spelling the parameters into the pattern is a trap this
+ * project has been caught by before: adding one is a perfectly ordinary change
+ * — `since` was added for the shutter path — and it turned every check in this
+ * file vacuous at a stroke. The guard below is what caught it, and it should
+ * not have had anything to catch.
+ */
+function body(name) {
+  const at = CHAT.indexOf(`function ${name}(`);
+  assert.ok(at >= 0, `could not find ${name} — every check on it would be vacuous`);
+  // The opening brace of the BODY, which is not simply the next brace along:
+  // findScreenshot returns Promise<{ id: string; … } | null>, and taking the
+  // first `{` handed back that type instead of the function — passing the
+  // name check and making every assertion below meaningless. So braces seen
+  // inside a type argument are skipped over.
+  let open = -1;
+  let angle = 0;
+  for (let i = CHAT.indexOf('(', at); i < CHAT.length; i++) {
+    const c = CHAT[i];
+    if (c === '<') angle++;
+    // Not the `>` of an arrow in a function type.
+    else if (c === '>' && CHAT[i - 1] !== '=') angle = Math.max(0, angle - 1);
+    else if (c === '{') {
+      if (angle === 0) { open = i; break; }
+      i = match(i);
+    }
+  }
+  assert.ok(open > at, `${name} has no body`);
+  const end = match(open);
+  const text = CHAT.slice(open + 1, end);
+  // The failure above, caught rather than described: a type literal is one
+  // line, a function body in this file never is.
+  assert.ok(text.includes('\n'), `${name}'s body came back as a single line — the wrong braces were matched`);
+  return text;
+}
+
+/** The index of the `}` closing the `{` at `from`. */
+function match(from) {
+  let depth = 0;
+  for (let i = from; i < CHAT.length; i++) {
+    if (CHAT[i] === '{') depth++;
+    else if (CHAT[i] === '}' && --depth === 0) return i;
+  }
+  assert.fail('unbalanced braces');
+}
+
 function check() {
-  const m = /async function findScreenshot\(mayAsk: boolean\)[^{]*\{([\s\S]*?)\n  \}/.exec(CHAT);
-  assert.ok(m, 'could not find findScreenshot — every check here would be vacuous');
-  return m[1];
+  return body('findScreenshot');
 }
 
 test('THE AUTOMATIC LOOK NEVER ASKS FOR PERMISSION', () => {
@@ -112,8 +158,29 @@ test('ONLY FRESH ASSETS ARE EVEN FETCHED', () => {
   // The window is enforced twice: once in the query, so a page of old photos
   // is not read at all, and once in pickShot, which is what is tested in
   // screenshots.test.js.
-  assert.ok(/createdAfter: now - FRESH_MS/.test(check()),
+  const fn = check();
+  assert.ok(/createdAfter:/.test(fn),
     'every photo in the library is fetched and then thrown away');
+  // Whichever moment is being asked about, the query is bounded. The shutter
+  // path narrows it further still — to the shot just taken — and the two
+  // looks that ask about no particular moment keep the freshness window.
+  assert.ok(/createdAfter: floor === null \? now - FRESH_MS : floor/.test(fn),
+    'the query is not bounded by the freshness window on the ordinary look');
+});
+
+test('THE SHUTTER ASKS ABOUT THE SHOT JUST TAKEN, not the newest one there is', () => {
+  // THE FAILURE THIS GUARDS IS OFFERING THE PREVIOUS SCREENSHOT.
+  //
+  // On Android 14 and up the event arrives BEFORE the picture is written, so
+  // "the newest screenshot" at that moment is still the one before it — and
+  // that one stays inside the freshness window for three minutes. Without a
+  // floor under the search, the first look after the shutter puts somebody
+  // else's bank balance on screen with a Send button beside it.
+  const fn = check();
+  assert.ok(/const floor = typeof since === 'number' \? since - SHOT_BACKDATE_MS : null;/.test(fn),
+    'the shutter path has no floor under which a picture is not this one');
+  assert.ok(/since: floor/.test(fn),
+    'the floor bounds the query but not the picking');
 });
 
 test('AN OFFER THAT NO LONGER QUALIFIES IS TAKEN DOWN', () => {
@@ -192,6 +259,62 @@ test('…and the chat actually passes it down', () => {
   assert.ok(/screenshot=\{shot\}/.test(CHAT), 'the offer is never handed to the composer');
   assert.ok(/onSendScreenshot=\{takeScreenshot\}/.test(CHAT), 'tapping it is not wired up');
   assert.ok(/onDismissScreenshot=\{dismissScreenshot\}/.test(CHAT), 'dismissing it is not wired up');
+});
+
+// ── The shutter ─────────────────────────────────────────────────────────────
+//
+// The case the whole feature is named after, and the one that did not work:
+// a screenshot taken WITH THE CHAT ON SCREEN. Everything above it was built
+// and wired, and none of it ran, because the only trigger was the app coming
+// back to the front and taking a screenshot does not background the app.
+
+test('A SCREENSHOT TAKEN WITH THE CHAT OPEN IS NOTICED AT ALL', () => {
+  assert.ok(/ScreenCapture\.addScreenshotListener\(/.test(CHAT),
+    'nothing listens for the shutter, so a screenshot taken in the app raises no offer');
+});
+
+test('…AND THE NATIVE SIDE IS ACTUALLY REGISTERED FOR IT', () => {
+  // Android 14 and up detect screenshots with registerScreenCaptureCallback,
+  // and expo-screen-capture calls that from preventScreenCapture and
+  // allowScreenCapture ONLY — never from addScreenshotListener. Subscribe
+  // alone and no event ever arrives, on the newest phones and only those.
+  //
+  // It is asked for under its own key. Sharing the default key would mean an
+  // "allow" from here could lift the block the one-time-content effect puts
+  // up, which is the one thing in this file that is not a convenience.
+  assert.ok(/ScreenCapture\.allowScreenCaptureAsync\('screenshot-offer'\)/.test(CHAT),
+    'the Android 14 screenshot callback is never registered, so the listener is dead there');
+});
+
+test('THE SHUTTER KEEPS LOOKING, because the picture is not written yet', () => {
+  const fn = body('shotAtShutter');
+  assert.ok(/keepLooking\(/.test(fn),
+    'one look at the shutter finds nothing on Android 14 and gives up');
+  assert.ok(/SHOT_POLL_MS/.test(fn), 'it spins instead of waiting between looks');
+});
+
+test('…AND NEVER TAKES DOWN AN OFFER THAT IS ALREADY UP', () => {
+  // checkScreenshot ASSIGNS, so that a stale offer comes down. This must not:
+  // a retry that has not found the new picture yet would wipe the chip the
+  // previous screenshot put up a moment ago.
+  const fn = body('shotAtShutter');
+  assert.ok(/if \(found\)/.test(fn) && /setShot\(found\)/.test(fn),
+    'the shutter does not set the offer from what it found');
+  assert.ok(!/setShot\(null\)/.test(fn) && !/setShot\(await/.test(fn),
+    'a look that found nothing clears an offer that is already on screen');
+});
+
+test('A SCREEN THAT HAS GONE STOPS LOOKING', () => {
+  // The loop outlives a single render by design — it has to, since it waits
+  // seconds for a file. Leaving the chat while it waits must end it, or it
+  // sets state on a screen that is gone and goes on asking the media library
+  // for pictures nobody will be shown.
+  const fn = body('shotAtShutter');
+  assert.ok(/while \(alive\(\)\)/.test(fn), 'the wait does not stop when the screen does');
+  assert.ok(/if \(alive\(\)\) setShot\(found\)/.test(fn),
+    'a picture found after the screen closed is still pushed into it');
+  assert.ok(/return \(\) => \{ alive = false; sub\?\.remove\(\); \};/.test(CHAT),
+    'the listener and its flag are not cleaned up together');
 });
 
 let passed = 0, failed = 0;

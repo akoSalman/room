@@ -320,12 +320,48 @@ test('THE PLAYER USES THE RULE, and the callback made for this', () => {
     'the one callback that means "the picture is ready" is still unused');
 });
 
+/**
+ * The playback-status handler, by matching braces.
+ *
+ * Needed because the check below used to be `!/didJustFinish/` over the whole
+ * file — a text match standing in for a behaviour. Finishing is now acted on
+ * deliberately (the playhead goes back to the start), so the proxy failed on
+ * code that does exactly what it was guarding: it never advances. What it
+ * meant to say is said directly here instead.
+ */
+/**
+ * The same, with the comments taken out.
+ *
+ * Every negative assertion below has to read this rather than the raw text. A
+ * comment explaining why a bare seek to zero would be wrong CONTAINS a bare
+ * seek to zero, so `!/setPositionAsync\(0\)/` failed on the very code that
+ * avoids it — the proxy objecting to the explanation instead of the act.
+ */
+function statusCode() {
+  return statusHandler().replace(/\/\/[^\n]*/g, '');
+}
+
+function statusHandler() {
+  const at = vp.indexOf('const onStatus = useCallback(');
+  assert.ok(at >= 0, 'could not find the status handler — the checks on it would be vacuous');
+  const open = vp.indexOf('{', vp.indexOf('=>', at));
+  let depth = 0;
+  for (let i = open; i < vp.length; i++) {
+    if (vp[i] === '{') depth++;
+    else if (vp[i] === '}' && --depth === 0) return vp.slice(open + 1, i);
+  }
+  assert.fail('the status handler is unbalanced');
+}
+
 test('FINISHING A VIDEO DOES NOT START THE NEXT ONE', () => {
   // Asked for. A video that runs on into the next one spends somebody's data
   // on something they did not choose to watch, and these connections are paid
   // for by the megabyte.
-  assert.ok(!/didJustFinish/.test(vp),
+  const st = statusHandler();
+  assert.ok(!/onSelect\(/.test(statusCode()),
     'the player advances to the next video by itself again');
+  assert.ok(!/playlist\[/.test(statusCode()),
+    'the status handler reaches into the playlist, which is how auto-advance starts');
   // The skip buttons stay: choosing the next one is not the same as being
   // given it.
   assert.ok(/hasNext && onSelect\(playlist\[index \+ 1\]\)/.test(vp),
@@ -338,6 +374,111 @@ test('…and gives up rather than spinning for ever', () => {
   assert.ok(/openTimedOut|OPEN_TIMEOUT_MS/.test(vp), 'there is still no way out of a stuck open');
   // Cleared, or the deadline fires into a video that opened perfectly.
   assert.ok(/clearTimeout/.test(vp), 'the deadline is never cancelled');
+});
+
+// ── Reaching the end ────────────────────────────────────────────────────────
+//
+// Asked for: when the video reaches the end the head should go back to the
+// start, so that tapping play plays it again. expo-av leaves a finished video
+// parked on its last frame with the position at the duration, and asking a
+// player that is already at the end to play gives nothing to watch — the
+// picture does not move and the button looks broken.
+
+test('A VIDEO THAT HAS JUST FINISHED IS RECOGNISED', () => {
+  assert.strictEqual(V.videoJustEnded({ isLoaded: true, didJustFinish: true }), true);
+});
+
+test('…AND ONE THAT IS MERELY PAUSED AT THE END IS NOT', () => {
+  // The distinction matters: this fires a seek, and a seek on every status
+  // update of a paused video would fight anybody trying to scrub it.
+  assert.strictEqual(V.videoJustEnded({
+    isLoaded: true, didJustFinish: false, isPlaying: false,
+    positionMillis: 30000, durationMillis: 30000,
+  }), false);
+});
+
+test('A LOOPING VIDEO WINDS ITSELF BACK', () => {
+  // Two things seeking the same playhead is one too many.
+  assert.strictEqual(V.videoJustEnded({ isLoaded: true, didJustFinish: true, isLooping: true }), false);
+});
+
+test('NOTHING IS CONCLUDED FROM A VIDEO THAT IS NOT LOADED', () => {
+  // The unloaded status carries the errors, and didJustFinish on one of those
+  // would mean a seek into a player that has nothing to seek.
+  assert.strictEqual(V.videoJustEnded({ isLoaded: false, didJustFinish: true }), false);
+  assert.strictEqual(V.videoJustEnded({ didJustFinish: true }), false);
+});
+
+test('A STATUS THAT IS NOT A STATUS DECIDES NOTHING', () => {
+  for (const st of [null, undefined, 0, '', 'ended', NaN, true]) {
+    assert.strictEqual(V.videoJustEnded(st), false, `st=${String(st)}`);
+  }
+});
+
+test('TRUTHY IS NOT TRUE, for either flag', () => {
+  // Read exactly, so a player reporting 1 and 0, or strings, cannot be
+  // misread in either direction.
+  assert.strictEqual(V.videoJustEnded({ isLoaded: 1, didJustFinish: 1 }), false);
+  assert.strictEqual(V.videoJustEnded({ isLoaded: true, didJustFinish: 'yes' }), false);
+});
+
+// ── Winding back, and the replay loop it must not become ────────────────────
+
+test('THE PLAYHEAD GOES BACK TO THE START ON FINISHING', () => {
+  const st = statusHandler();
+  assert.ok(/videoJustEnded\(st\)/.test(st),
+    'the end of a video is not noticed, so the head stays parked on the last frame');
+  assert.ok(/positionMillis: 0/.test(st), 'nothing winds the video back');
+});
+
+test('…WITHOUT REPLAYING IT, which is the whole hazard', () => {
+  // THE BUG THIS PREVENTS WOULD HAVE BEEN WORSE THAN THE ONE IT FIXES.
+  //
+  // expo-av does not clear its shouldPlay flag when a video finishes —
+  // SimpleExoPlayerData.onPlayerStateChanged only emits the finish — and the
+  // flag is true, from the player's own shouldPlay prop. Every seek ends in
+  // playPlayerWithRateAndMuteIfNecessary, which plays if by that flag it
+  // should. So a bare seek to zero restarts the video, over and over, on
+  // connections people pay for by the megabyte.
+  //
+  // Writing shouldPlay false in the SAME status call is what makes it a park:
+  // the flag is read from that status before the seek is applied.
+  const st = statusHandler();
+  assert.ok(/setStatusAsync\(\{ positionMillis: 0, shouldPlay: false \}\)/.test(st),
+    'the rewind can restart the video instead of parking it at the start');
+  assert.ok(!/setPositionAsync\(0\)/.test(statusCode()),
+    'a bare seek to zero is back, and with it the endless replay');
+});
+
+test('…ONCE PER FINISH, not once per status update', () => {
+  // A seek produces a status update of its own, and an unlatched rewind on a
+  // player still reporting the finish would ask for the seek that provoked it.
+  const st = statusHandler();
+  assert.ok(/if \(!rewound\.current\)/.test(st), 'the rewind is not latched, so it can ask for itself');
+  assert.ok(/rewound\.current = true/.test(st), 'the latch is never set');
+  assert.ok(/rewound\.current = false/.test(st), 'the latch is never cleared, so it only ever rewinds once');
+  // Cleared by playback RUNNING, so the next finish winds back too.
+  assert.ok(/else if \(st\.isPlaying\)/.test(st), 'the latch is not cleared by playback resuming');
+  // And on a different video, which gets its own first finish.
+  assert.ok(/rewound\.current = false;/.test(vp.slice(vp.indexOf('// A different video starts over'))),
+    'a new video inherits the previous one\'s latch');
+});
+
+test('THE PLAY BUTTON IS THERE TO TAP WHEN IT ENDS', () => {
+  // The controls hide themselves while playing, so by the end of a video they
+  // are usually gone — and "tapping play again" needs a play button. The
+  // auto-hide only runs while something is playing, so they then stay up.
+  const st = statusHandler();
+  assert.ok(/setControls\(true\)/.test(st), 'the video ends with no controls on screen to restart it');
+});
+
+test('THE BAR SAYS THE VIDEO IS OVER, not that it is at the end', () => {
+  // The status being handled says "at the end", so taking it at its word and
+  // waiting for the seek's own update would put the bar hard right and the
+  // clock on the full length for a frame first.
+  const st = statusHandler();
+  assert.ok(/setPosition\(ended \? 0 : \(st\.positionMillis \|\| 0\)\)/.test(st),
+    'the position is read straight from a status that says the video is at its end');
 });
 
 let passed = 0, failed = 0;

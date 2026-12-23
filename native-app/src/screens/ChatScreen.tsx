@@ -46,7 +46,10 @@ import UploadOverlay from '../components/UploadOverlay';
 import SaveOverlay from '../components/SaveOverlay';
 import * as save from '../saveProgress';
 import { parseDataUri, pastedName, fileUriFromText, extensionFor, shouldReadText, clipboardOffer } from '../pasteDrop';
-import { pickShot, isScreenshotName, isScreenshotAlbum, FRESH_MS } from '../screenshots';
+import {
+  pickShot, isScreenshotName, isScreenshotAlbum, FRESH_MS,
+  SHOT_BACKDATE_MS, SHOT_POLL_MS, keepLooking,
+} from '../screenshots';
 import * as pending from '../pendingMedia';
 import * as textDraft from '../textDraft';
 import {
@@ -2975,7 +2978,12 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
    *     for some other reason — on Android 13 the photo picker needs none, so
    *     that is far from everybody.
    */
-  async function findScreenshot(mayAsk: boolean): Promise<{ id: string; uri: string; name: string } | null> {
+  async function findScreenshot(mayAsk: boolean, since?: number): Promise<{ id: string; uri: string; name: string } | null> {
+    // The floor under "which picture is this?". Absent on the two looks that
+    // ask about no particular moment; set by the shutter, which asks about
+    // one exactly. See ../screenshots.ts SHOT_BACKDATE_MS for why the floor is
+    // a little earlier than the moment itself.
+    const floor = typeof since === 'number' ? since - SHOT_BACKDATE_MS : null;
     try {
       // Asked about PHOTOS only. The default covers audio and video as well,
       // so somebody who granted pictures and nothing else — which is a choice
@@ -3003,7 +3011,7 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
         first: album ? 1 : 16,
         mediaType: ['photo'],
         sortBy: ['creationTime'],
-        createdAfter: now - FRESH_MS,
+        createdAfter: floor === null ? now - FRESH_MS : floor,
         ...(album ? { album } : {}),
       });
       const assets = page?.assets || [];
@@ -3011,6 +3019,11 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
         shots: album ? assets : assets.filter(a => isScreenshotName(a.filename)),
         now,
         handled: shotHandled.current,
+        // Belt and braces, and not redundant: createdAfter filters on the
+        // library's own date column, and this filters on the value that comes
+        // back. A device that disagrees with itself about which is which ends
+        // up offering no picture rather than the wrong one.
+        ...(floor === null ? {} : { since: floor }),
       });
       if (!pick) return null;
       // The asset's own uri is not always a readable path; this is.
@@ -3035,6 +3048,70 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
   async function checkScreenshot() {
     setShot(await findScreenshot(false));
   }
+
+  /**
+   * The look that follows the shutter.
+   *
+   * Everything downstream of this already existed — the chip, the thumbnail,
+   * the send, the dismissal. What did not exist was the event: the automatic
+   * look runs when the app comes to the front, and taking a screenshot does
+   * not background the app, so the case the request is about never ran.
+   *
+   * Two things make this different from `checkScreenshot`, and both are about
+   * being asked at the shutter rather than at an arbitrary moment:
+   *
+   *   - it looks REPEATEDLY. On Android 14 and up the event arrives before the
+   *     picture has been written, so the first look finding nothing is the
+   *     normal case rather than the answer;
+   *
+   *   - it only ever SETS the offer. `checkScreenshot` assigns, so that a
+   *     stale offer is taken down; this one must not, or a retry that finds
+   *     nothing would wipe the chip the previous screenshot just put up.
+   */
+  async function shotAtShutter(takenAt: number, alive: () => boolean) {
+    const started = Date.now();
+    while (alive()) {
+      const found = await findScreenshot(false, takenAt);
+      if (found) { if (alive()) setShot(found); return; }
+      if (!keepLooking({ found: false, waitedMs: Date.now() - started })) return;
+      await new Promise(r => setTimeout(r, SHOT_POLL_MS));
+    }
+  }
+
+  useEffect(() => {
+    let alive = true;
+    let sub: { remove: () => void } | null = null;
+    // ── Why an "allow" call belongs in a listener's effect ───────────────────
+    //
+    // On Android 14 and up, adding a JavaScript listener registers NOTHING.
+    // expo-screen-capture detects screenshots there with
+    // Activity.registerScreenCaptureCallback, and the only two things that
+    // ever call it are preventScreenCapture and allowScreenCapture — not
+    // addScreenshotListener. Subscribe alone and the events never come.
+    //
+    // It happens to work today because the one-time-content effect above calls
+    // allowScreenCaptureAsync on mount. That is an accident: screenshot
+    // detection would die, silently and on the newest phones only, the day
+    // that effect changed. So this asks for itself.
+    //
+    // Under its OWN key, which is what makes it safe to call from here: an
+    // "allow" only reaches the native side once no key is asking for a block,
+    // so this cannot unblock a one-time photo that the other effect is
+    // deliberately protecting.
+    ScreenCapture.allowScreenCaptureAsync('screenshot-offer').catch(() => {});
+    try {
+      // Wrapped, because a listener is not a promise: in a build without the
+      // native module this throws where it stands, and it taking the whole
+      // chat screen down with it would be a poor trade for a convenience.
+      sub = ScreenCapture.addScreenshotListener(() => {
+        // Read HERE rather than inside the loop. The moment being asked about
+        // is the shutter, and the loop may still be running seconds later.
+        shotAtShutter(Date.now(), () => alive);
+      });
+    } catch {}
+    return () => { alive = false; sub?.remove(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** Stage a screenshot, exactly as a pasted or a picked picture is staged. */
   function stageScreenshot(s: { id: string; uri: string; name: string }) {
@@ -4760,26 +4837,33 @@ export default function ChatScreen({ room, onBack, onOpenDM, onOpenProfile, onOp
     return () => clearInterval(t);
   }, []);
 
-  // Hardware back on the video: shrink first, close from the floating window.
-  // Leaving the chat outright would be a surprise while something is playing.
+  // Hardware back CLOSES the player.
+  //
+  // It used to shrink to the floating window first, on the reasoning that
+  // leaving while something was playing would be a surprise. The report is the
+  // opposite: back during a video drops it into the little floating window,
+  // still playing, and being rid of it then takes a second press that nobody
+  // expects to need. Back is the way out of the thing you opened, and what is
+  // behind the player is the conversation — not the door out of the app, which
+  // is what that reasoning was really guarding against.
+  //
+  // The floating window has not gone anywhere. It is what the shrink button on
+  // the controls is for, and that button is now the only thing that asks for
+  // it — which is the difference between a feature and an ambush.
   useEffect(() => {
     if (!videoItem) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      // Opened from the files tab: back is the step back to it, and shrinking
-      // to the floating window first would be a detour nobody asked for.
-      if (videoFromMedia) {
-        setVideoItem(null);
-        setVideoMini(false);
-        closedVideo();
-        return true;
-      }
-      if (!videoMini) { setVideoMini(true); return true; }
       setVideoItem(null);
       setVideoMini(false);
+      // Nothing at all unless the video was opened from the files tab, which
+      // this puts back. Closing from the floating window used to skip it, so a
+      // video opened from the files tab, shrunk, and then dismissed lost the
+      // tab it came from.
+      closedVideo();
       return true;
     });
     return () => sub.remove();
-  }, [videoItem, videoMini, videoFromMedia]);
+  }, [videoItem, videoFromMedia]);
 
   // Hardware back after "show in chat" goes back to the files tab.
   //

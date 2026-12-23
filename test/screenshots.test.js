@@ -29,7 +29,10 @@ if (!fs.existsSync(TSC)) {
 const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'screenshots-'));
 execFileSync(TSC, [path.join(NAT, 'src', 'screenshots.ts'),
   '--outDir', OUT, '--module', 'commonjs', '--target', 'es2019', '--skipLibCheck'], { stdio: 'pipe' });
-const { isScreenshotAlbum, isScreenshotName, pickShot, FRESH_MS } = require(path.join(OUT, 'screenshots.js'));
+const {
+  isScreenshotAlbum, isScreenshotName, pickShot, FRESH_MS,
+  keepLooking, SHOT_BACKDATE_MS, SHOT_WAIT_MS, SHOT_POLL_MS,
+} = require(path.join(OUT, 'screenshots.js'));
 
 const tests = [];
 const test = (n, f) => tests.push({ n, f });
@@ -150,6 +153,94 @@ test('THE WINDOW IS LONG ENOUGH TO BE USED AND SHORT ENOUGH TO BE FORGOTTEN', ()
   // next time the chat is opened.
   assert.ok(FRESH_MS >= 60 * 1000, 'the window is under a minute, which is not long enough to cross two apps');
   assert.ok(FRESH_MS <= 10 * 60 * 1000, 'the window is over ten minutes, so a stale screenshot is offered');
+});
+
+// ── Asked at the shutter ────────────────────────────────────────────────────
+//
+// The offer used to be looked for only when the app came back to the front,
+// and taking a screenshot does not background the app — so the case the
+// feature is named after never ran. The listener supplies the event; these
+// rules are what make an answer at THAT moment safe, because at that moment
+// the picture may not have been written yet.
+
+test('THE PREVIOUS SCREENSHOT IS NOT THE ONE JUST TAKEN', () => {
+  // The failure this exists to stop. At the shutter on Android 14 the new
+  // picture does not exist, and the one before it is still inside the
+  // freshness window — so "the newest screenshot" is the wrong answer, and a
+  // screenshot is very often of something private.
+  const now = 1_000_000;
+  const previous = { id: 'old', filename: 'Screenshot_1.png', creationTime: now - 40_000 };
+  // Without a floor it is offered, which is the whole bug.
+  assert.strictEqual(pickShot({ shots: [previous], now }).id, 'old');
+  // With one, nothing is.
+  assert.strictEqual(pickShot({ shots: [previous], now, since: now - SHOT_BACKDATE_MS }), null);
+});
+
+test('…AND THE ONE JUST TAKEN STILL IS', () => {
+  const now = 1_000_000;
+  const fresh = { id: 'new', filename: 'Screenshot_2.png', creationTime: now };
+  assert.strictEqual(pickShot({ shots: [fresh], now, since: now - SHOT_BACKDATE_MS }).id, 'new');
+});
+
+test('A PICTURE DATED A MOMENT EARLY IS STILL THIS ONE', () => {
+  // The two timestamps are not the same clock: the picture is dated when it
+  // is written and the moment is read when the callback reaches JavaScript.
+  // A floor of exactly the shutter would throw away the real screenshot on any
+  // phone where those disagree by a few hundred milliseconds — and then the
+  // feature simply never works, with nothing on screen to say why.
+  const now = 1_000_000;
+  const justBefore = { id: 'new', filename: 'Screenshot_2.png', creationTime: now - 1200 };
+  assert.strictEqual(pickShot({ shots: [justBefore], now, since: now - SHOT_BACKDATE_MS }).id, 'new');
+  assert.ok(SHOT_BACKDATE_MS >= 1000, 'no room at all for the two clocks to disagree');
+  // And not so much room that a genuinely older picture gets through.
+  assert.ok(SHOT_BACKDATE_MS <= 10_000, 'old enough to be the wrong picture');
+});
+
+test('THE FLOOR DOES NOT OVERRIDE THE OTHER REASONS TO SAY NO', () => {
+  const now = 1_000_000;
+  const shot = { id: 'new', filename: 'Screenshot_2.png', creationTime: now };
+  assert.strictEqual(
+    pickShot({ shots: [shot], now, since: now - SHOT_BACKDATE_MS, handled: ['new'] }), null,
+    'one already sent or waved away comes back as an offer');
+});
+
+test('A NONSENSE FLOOR IS NO FLOOR, not a wall', () => {
+  // Rather than comparing everything against NaN and refusing every picture,
+  // which is how a feature stops working with nothing to show for it.
+  const now = 1_000_000;
+  const shot = { id: 'new', filename: 'Screenshot_2.png', creationTime: now };
+  for (const since of [NaN, Infinity, undefined, null, 'soon']) {
+    assert.strictEqual(pickShot({ shots: [shot], now, since }).id, 'new', `since=${String(since)}`);
+  }
+});
+
+test('THE SEARCH FOR THE FILE GIVES UP', () => {
+  // Android 14 fires before writing the picture, so the first look finding
+  // nothing is the normal case. A screenshot that is never written — refused
+  // by policy, saved where the media library cannot see it — must end in no
+  // offer rather than in a loop.
+  assert.strictEqual(keepLooking({ found: false, waitedMs: 0 }), true);
+  assert.strictEqual(keepLooking({ found: false, waitedMs: SHOT_WAIT_MS - 1 }), true);
+  assert.strictEqual(keepLooking({ found: false, waitedMs: SHOT_WAIT_MS }), false);
+  assert.strictEqual(keepLooking({ found: false, waitedMs: SHOT_WAIT_MS + 5000 }), false);
+});
+
+test('…AND STOPS THE MOMENT IT IS FOUND', () => {
+  assert.strictEqual(keepLooking({ found: true, waitedMs: 0 }), false);
+});
+
+test('AN UNREADABLE WAIT STOPS, rather than looking for ever', () => {
+  for (const waitedMs of [undefined, null, NaN, 'a while', -1, {}]) {
+    assert.strictEqual(keepLooking({ found: false, waitedMs }), false, `waitedMs=${String(waitedMs)}`);
+  }
+  assert.strictEqual(keepLooking(null), false);
+});
+
+test('THE WAIT IS LONG ENOUGH TO BE WORTH MAKING, and polls sanely', () => {
+  // A wait shorter than the delay between a shutter and a written file is a
+  // feature that looks implemented and never fires.
+  assert.ok(SHOT_WAIT_MS >= 2000, 'gives up before Android has written the picture');
+  assert.ok(SHOT_POLL_MS > 0 && SHOT_POLL_MS < SHOT_WAIT_MS, 'the poll interval cannot divide the wait');
 });
 
 let passed = 0, failed = 0;

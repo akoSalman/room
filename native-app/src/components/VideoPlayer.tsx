@@ -28,7 +28,7 @@ import { C } from '../theme';
 import { fmtBytes } from '../download';
 import {
   msFromTouch, fraction, clampSeek, nextSpeed, speedLabel, canChangeSpeed,
-  videoIsOpen, openTimedOut, OPEN_TIMEOUT_MS,
+  videoIsOpen, videoJustEnded, openTimedOut, OPEN_TIMEOUT_MS,
 } from '../videoControls';
 import { mediaSource } from '../mediaSource';
 
@@ -102,6 +102,10 @@ export default function VideoPlayer({
   const [controls, setControls] = useState(true);
   const [scrubbing, setScrubbing] = useState(false);
   const [scrubMs, setScrubMs] = useState(0);
+  // Wound back for the finish being reported now. A ref rather than state: it
+  // is read and written inside the status handler, which arrives several times
+  // a second, and a re-render per update would be a waste of a phone.
+  const rewound = useRef(false);
 
   const index = item ? playlist.findIndex(p => String(p.id) === String(item.id)) : -1;
   const hasNext = index >= 0 && index < playlist.length - 1;
@@ -129,6 +133,7 @@ export default function VideoPlayer({
     setReady(false); setFailed(false); setBuffering(true);
     setPosition(0); setDuration(0); setPlayableMs(0); setAttempt(0);
     setReason('');
+    rewound.current = false;
   }, [item?.url]);
 
   // A deadline on opening.
@@ -164,7 +169,15 @@ export default function VideoPlayer({
     setFailed(false);
     setBuffering(!!st.isBuffering);
     setPlaying(!!st.isPlaying);
-    if (!scrubbing) setPosition(st.positionMillis || 0);
+    // ── Back to the start on finishing ───────────────────────────────────────
+    //
+    // The position is shown as zero rather than as the duration, and shown
+    // from here rather than left to the seek's own status update: the update
+    // this is handling says "at the end", so taking it at its word first would
+    // put the bar hard right and the time on the full length for a frame
+    // before the rewind landed. The video is over; the bar should say so.
+    const ended = videoJustEnded(st);
+    if (!scrubbing) setPosition(ended ? 0 : (st.positionMillis || 0));
     setDuration(st.durationMillis || 0);
     setPlayableMs((st as any).playableDurationMillis ?? 0);
     // Open means LOADED. Asking whether it had started playing meant a video
@@ -178,6 +191,43 @@ export default function VideoPlayer({
     // they did not ask to watch, and on these connections that is the
     // expensive kind of surprise. The skip button beside the play button is
     // how you get to the next one.
+    //
+    // What finishing DOES do is wind back, so that the skip button is not the
+    // only thing left to press.
+    if (ended) {
+      // Latched, and cleared again by playback actually running. A seek
+      // produces a status update of its own, and on a player that still has
+      // didJustFinish set on it an unlatched rewind would ask for the same
+      // seek that provoked it — a loop with a device in it. Once per finish is
+      // also simply what is meant.
+      if (!rewound.current) {
+        rewound.current = true;
+        // PARKED at the start, not restarted from it — and the two have to be
+        // asked for together.
+        //
+        // A bare setPositionAsync(0) would have replayed the video on the
+        // spot, over and over. Nothing clears expo-av's shouldPlay flag when a
+        // video finishes (SimpleExoPlayerData only emits didJustFinish), the
+        // flag was set true by this element's shouldPlay prop, and a seek ends
+        // in playPlayerWithRateAndMuteIfNecessary — which plays, because by
+        // that flag it still should. An endless replay is the one outcome here
+        // worse than doing nothing: it spends the data of people who pay for
+        // it by the megabyte on a video they already watched.
+        //
+        // Writing shouldPlay false in the SAME call is what makes it a park:
+        // the flag is read from this status before the seek, so the player is
+        // put to sleep, moved to zero, and left there. Play then means play.
+        videoRef.current?.setStatusAsync({ positionMillis: 0, shouldPlay: false }).catch(() => {});
+      }
+      // The controls hide themselves while playing, so by the end of a video
+      // they are usually gone — and "tap play again" needs a play button to
+      // tap. Bringing them back is part of the same request, not a separate
+      // flourish: the auto-hide only runs while something is playing, so they
+      // now stay up.
+      setControls(true);
+    } else if (st.isPlaying) {
+      rewound.current = false;
+    }
   }, [scrubbing]);
 
   const togglePlay = useCallback(() => {

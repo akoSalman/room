@@ -51,15 +51,40 @@ test('…BY EVERY WAY OF CLOSING IT', () => {
   // half the time.
   assert.ok(/onClose=\{\(\) => \{ setVideoItem\(null\); setVideoMini\(false\); closedVideo\(\); \}\}/.test(CHAT),
     'the player\'s own close button does not come back');
-  const back = /if \(!videoItem\) return;([\s\S]*?)\n  \}, \[videoItem, videoMini, videoFromMedia\]\);/.exec(CHAT);
-  assert.ok(back, 'the video back handler no longer depends on where it came from');
-  assert.ok(/if \(videoFromMedia\) \{[\s\S]*?closedVideo\(\);/.test(back[1]),
+  // Matched on what the handler IS FOR rather than on the list of states it
+  // happens to watch: `videoMini` left that list when back stopped shrinking,
+  // and a pattern spelling out the old list would have failed on the change
+  // it was meant to be indifferent to.
+  const back = /if \(!videoItem\) return;([\s\S]*?)\n  \}, \[videoItem, videoFromMedia\]\);/.exec(CHAT);
+  assert.ok(back, 'could not find the video back handler — the checks on it would be vacuous');
+  assert.ok(/closedVideo\(\);/.test(back[1]),
     'hardware back on a video from the files tab does not come back to it');
-  // And it does NOT shrink to the floating window first, which would be a
-  // detour out of a journey the person is trying to finish.
-  const branch = /if \(videoFromMedia\) \{([\s\S]*?)\n      \}/.exec(back[1]);
-  assert.ok(branch && !/setVideoMini\(true\)/.test(branch[1]),
-    'back from the files tab shrinks the video instead of closing it');
+  // Unconditionally, which is the change: it used to be the one branch of
+  // the handler that closed, and shrinking was what every other video got.
+  assert.ok(!/if \(videoFromMedia\)/.test(back[1]),
+    'coming back to the files tab is a special case again, so other videos do not close');
+});
+
+test('HARDWARE BACK CLOSES THE PLAYER, rather than shrinking it', () => {
+  // Reported as: back during a video drops it into the little floating window,
+  // still playing, and being rid of it then takes a second press nobody
+  // expects to need. Back is the way out of the thing you opened, and what is
+  // behind the player is the conversation — not the way out of the app, which
+  // is what the old "shrink first" reasoning was really guarding against.
+  const back = /if \(!videoItem\) return;([\s\S]*?)\n  \}, \[videoItem, videoFromMedia\]\);/.exec(CHAT);
+  assert.ok(back, 'could not find the video back handler');
+  const code = back[1].replace(/\/\/[^\n]*/g, '');
+  assert.ok(!/setVideoMini\(true\)/.test(code), 'back still shrinks the video to the floating window');
+  assert.ok(/setVideoItem\(null\)/.test(code), 'back does not close the player');
+  assert.ok(/setVideoMini\(false\)/.test(code), 'the next video opens into the floating window');
+});
+
+test('…AND THE SHRINK BUTTON IS STILL THERE', () => {
+  // The floating window was not the problem. Being put into it without asking
+  // was. Asking for it is what the button on the controls is for.
+  const PLAYER = fs.readFileSync(path.join(NAT, 'src', 'components', 'VideoPlayer.tsx'), 'utf8');
+  assert.ok(/onPress=\{onMinimize\}/.test(PLAYER), 'there is now no way to shrink the player at all');
+  assert.ok(/onMinimize=\{\(\) => setVideoMini\(true\)\}/.test(CHAT), 'the shrink button is not wired up');
 });
 
 test('A PHOTO FROM THE FILES TAB COMES BACK TOO', () => {
